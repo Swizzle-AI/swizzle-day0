@@ -33,6 +33,22 @@ flowchart LR
 
 ---
 
+## Measured Google Colab Pro Benchmarks (NVIDIA L4, `sm89`, 64 MB L2 Flush)
+
+Verified end-to-end on a live Google Colab Pro **NVIDIA L4** (`23,034 MiB`, `300 GB/s` HBM, `BF16`, `batch_tokens=1024`) against `Qwen/Qwen2.5-0.5B-Instruct` — full log in [`benchmarks/colab_pro_l4_qwen25_05b.md`](benchmarks/colab_pro_l4_qwen25_05b.md):
+
+| Operator (`BF16`, `T=1024`) | PyTorch Eager (ms) | Swizzle Triton (ms) | Speedup | Measured HBM BW | % L4 Roofline | Bottleneck |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| **`rmsnorm`** | `0.0778` | **`0.0174`** | **`4.47x`** | **`210.9 GB/s`** | **`70.3%`** | `hbm-bandwidth-saturated` |
+| **`swiglu`** | `0.4639` | **`0.1362`** | **`3.41x`** | **`219.4 GB/s`** | **`73.1%`** | `hbm-bandwidth-saturated` |
+| **`rope`** | `0.0440` | **`0.0113`** | **`3.91x`** | `84.4 GB/s` | `28.1%` | `launch-latency-bound` |
+| **`add_rmsnorm`** | `0.1116` | **`0.0348`** | **`3.21x`** | **`210.9 GB/s`** | **`70.3%`** | `hbm-bandwidth-saturated` |
+
+- **Automated Lowering:** `222` modules scanned -> **`49` RMSNorm + `24` SwiGLU MLPs** fused automatically (`146` HBM round-trips eliminated/forward), **`100%` greedy token parity**, `KL = 2.90e-03`, `cosine = 0.9994`.
+- **Zero-Load Inspector & Live Jinja2 Fuzzer:** Remote HTTP `Range` safetensors header read succeeded with zero weight download; live 6-case fuzzer caught a real `multimodal_content` `TypeError` in the model's HF chat template.
+
+---
+
 ## Google Colab Pro GPU Support Matrix
 
 | Colab GPU | SM Arch | VRAM | HBM BW | Auto-Selected Precision | KV Cache Dtype | Recommended Day-0 Sweet Spot |

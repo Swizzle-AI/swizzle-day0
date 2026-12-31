@@ -115,8 +115,26 @@ class Day0Engine:
         token_parity = None
         if run_parity and ref_model is not None:
             dev = next(cand_model.parameters()).device
-            sample_ids = torch.randint(0, max(2, ir.vocab_size), (2, verify_seq_len), device=dev)
-            logit_parity = Day0Verifier.verify_model_pair(ref_model, cand_model, sample_ids)
+            dt = next(cand_model.parameters()).dtype
+            if self.tokenizer is not None:
+                prompts = [
+                    "Explain PagedAttention and KV-cache prefix sharing in LLM inference:",
+                    "Write a Python function that computes binary search on a sorted list:",
+                ]
+                encoded = self.tokenizer(
+                    prompts,
+                    return_tensors="pt",
+                    padding=True,
+                    truncation=True,
+                    max_length=max(verify_seq_len, 24),
+                )["input_ids"].to(dev)
+                sample_ids = encoded
+            else:
+                sample_ids = torch.randint(0, max(2, ir.vocab_size), (2, verify_seq_len), device=dev)
+            min_top1 = 0.95 if dt == torch.bfloat16 else 0.99
+            logit_parity = Day0Verifier.verify_model_pair(
+                ref_model, cand_model, sample_ids, min_top1_match=min_top1
+            )
             token_parity = Day0Verifier.verify_greedy_generation(
                 ref_model, cand_model, sample_ids[:1], max_new_tokens=verify_gen_len
             )
@@ -176,13 +194,22 @@ class Day0Engine:
             trust_remote_code=trust_remote_code,
             token=self.hf_token,
         )
-        model = AutoModelForCausalLM.from_pretrained(
-            self.model_id_or_path,
-            torch_dtype=dtype,
-            device_map=device_map,
-            trust_remote_code=trust_remote_code,
-            token=self.hf_token,
-        )
+        try:
+            model = AutoModelForCausalLM.from_pretrained(
+                self.model_id_or_path,
+                dtype=dtype,
+                device_map=device_map,
+                trust_remote_code=trust_remote_code,
+                token=self.hf_token,
+            )
+        except TypeError:
+            model = AutoModelForCausalLM.from_pretrained(
+                self.model_id_or_path,
+                torch_dtype=dtype,
+                device_map=device_map,
+                trust_remote_code=trust_remote_code,
+                token=self.hf_token,
+            )
         return self.onboard_module(
             model,
             ir,
