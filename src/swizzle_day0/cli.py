@@ -12,6 +12,7 @@ import torch
 from swizzle_day0.engine import Day0Engine
 from swizzle_day0.hillclimb import KernelHillclimber
 from swizzle_day0.inspector import HardwarePlanner, HardwareProfile, ModelInspector
+from swizzle_day0.manifest import compile_swizzle_manifest
 from swizzle_day0.verifier import Day0QualificationReport
 
 
@@ -141,6 +142,23 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_export_manifest(args: argparse.Namespace) -> int:
+    hw = _resolve_hardware(args.gpu)
+    ir = ModelInspector.inspect(args.model, hf_token=args.hf_token)
+    plan = HardwarePlanner.plan(ir, hardware=hw, target_max_len=args.max_len)
+    hc_results = {}
+    if not args.skip_hillclimb:
+        dev = "cpu" if hw.sm_major == 0 or not torch.cuda.is_available() else "cuda"
+        climber = KernelHillclimber(hardware=hw, cache_dir=args.cache_dir, warmup=2, repeats=5)
+        hc_results = climber.tune_for_model(ir, batch_tokens=args.tokens, device=dev)
+
+    manifest = compile_swizzle_manifest(ir, plan, hillclimb_results=hc_results)
+    if args.output:
+        manifest.write(args.output)
+    print(manifest.to_json())
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="swizzle-day0",
@@ -196,6 +214,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--hf-token", default=None)
     p_srv.add_argument("--load-weights", action="store_true", help="Load HF weights into memory via transformers.")
     p_srv.set_defaults(func=_cmd_serve)
+
+    p_man = sub.add_parser(
+        "export-manifest",
+        help="Compile a Day-0 Swizzle Runtime manifest JSON for Swizzle-AI/swizzle-runtime.",
+    )
+    p_man.add_argument("model", help="Hugging Face repo ID or local checkpoint directory.")
+    p_man.add_argument("--gpu", default="auto")
+    p_man.add_argument("--max-len", type=int, default=None)
+    p_man.add_argument("--tokens", type=int, default=128)
+    p_man.add_argument("--cache-dir", default=".swizzle_day0_cache")
+    p_man.add_argument("--hf-token", default=None)
+    p_man.add_argument("--skip-hillclimb", action="store_true")
+    p_man.add_argument("--output", default=None, help="Write swizzle_day0_manifest.json to path.")
+    p_man.set_defaults(func=_cmd_export_manifest)
 
     return parser
 

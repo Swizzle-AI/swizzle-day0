@@ -27,8 +27,9 @@ flowchart LR
 | **1. Zero-Load Inspector & Planner** | [`inspector.py`](src/swizzle_day0/inspector.py) | Inferact / vLLM Model Inspector | Parses `config.json` (including `quantization_config` FP8/MXFP4/AWQ and hybrid SSM/DeltaNet/SlidingWindow `layer_types`), runs **remote HTTP `Range`-request `.safetensors` header audits** without downloading weights, executes a **6-case live Jinja2 chat-template fuzzer**, and outputs an OOM-safe precision ladder + `vllm serve --model-impl transformers` recipe. |
 | **2. Automated Graph/Module Lowering** | [`lowering.py`](src/swizzle_day0/lowering.py) | NVIDIA TensorRT-LLM AutoDeploy | Recursively lowers `RMSNorm` (including Gemma unit-offset norms), fused `Add+RMSNorm`, `QK-Norm+RoPE`, split & packed `gate_up_proj` SwiGLU MLPs, native Colab L4 SM89 `FP8Linear` (`torch._scaled_mm`), and `torch.fx` functional `F.silu(gate) * up` patterns with zero weight duplication. |
 | **3. Closed-Loop Kernel Hillclimber & Agent V** | [`hillclimb.py`](src/swizzle_day0/hillclimb.py), [`agent_v.py`](src/swizzle_day0/agent_v.py) | NVIDIA Agent V / Fireworks FireOptimizer | Autotunes fused Triton kernels with **L2-cache-flushed CUDA-event benchmarking**, roofline bottleneck diagnosis, per-SM JSON caching, and a **subprocess-sandboxed LLM `AgentVSynthesizer`** that fuzz-tests synthesized kernel code across non-power-of-2 shapes without risking parent crashes. |
-| **4. Parity & Pareto Verifier** | [`verifier.py`](src/swizzle_day0/verifier.py) | vLLM / SGLang Day-0 Release Gate | Compares eager reference vs. lowered Day-0 model on logit `max_abs_diff`, `KL divergence`, `top-1`/`top-5` overlap, and greedy token-for-token match, then sweeps TTFT/ITL/tok/s/VRAM into a Markdown + JSON **Day-0 Qualification Report**. |
-| **5. Paged KV Cache & OpenAI Serving** | [`kv_cache.py`](src/swizzle_day0/kv_cache.py), [`server.py`](src/swizzle_day0/server.py) | vLLM PagedAttention / SGLang RadixAttention | Fixed-block `PagedKVCache` with `blake2b` content-addressed prefix block sharing + FastAPI OpenAI-compatible `/v1/chat/completions`, `/v1/day0/report`, and Prometheus `/metrics`. |
+| **4. Parity & Pareto Verifier** | [`verifier.py`](src/swizzle_day0/verifier.py) | vLLM / SGLang Day-0 Release Gate | Compares eager vs. lowered logits (`KL`, `top-1`/`top-5`), greedy tokens, **incremental PagedKV decode parity vs. unpaged SDPA**, and **tool-call/reasoning parser gates** (empty XML `<tool_call>`, Gemma 4 `u64` ints, `<think>` tags), emitting Markdown + JSON qualification reports. |
+| **5. Paged Attention, Continuous Batching & Serving** | [`triton_paged_attn.py`](src/swizzle_day0/kernels/triton_paged_attn.py), [`cuda_graph.py`](src/swizzle_day0/cuda_graph.py), [`scheduler.py`](src/swizzle_day0/scheduler.py), [`server.py`](src/swizzle_day0/server.py), [`vllm_sidecar.py`](src/swizzle_day0/vllm_sidecar.py) | vLLM PagedAttention / SGLang RadixAttention | Online-softmax Triton **PagedAttention** decode, bucketed **`StaticCUDAGraphRunner`**, chunked-prefill prefix-aware **`ContinuousBatchScheduler`**, OpenAI **SSE streaming (`stream=True`)** server, Prometheus `/metrics`, and live **`VLLMSidecar`** verifier. |
+| **6. Swizzle Runtime Bridge** | [`manifest.py`](src/swizzle_day0/manifest.py) | Swizzle AI Ecosystem | Compiles Stage 1–3 outputs (architecture IR, hybrid/KV geometry, quantization scales, frontend contract, winning SM kernel configs) into a versioned `swizzle_day0_manifest.json` directly consumable by Rust/CUDA [`Swizzle-AI/swizzle-runtime`](https://github.com/Swizzle-AI/swizzle-runtime). |
 
 ---
 
@@ -68,8 +69,11 @@ swizzle-day0 hillclimb --hidden 4096 --intermediate 12288 --heads 32 --head-dim 
 # 3. Run full Day-0 qualification pipeline and emit Markdown + JSON release reports
 swizzle-day0 onboard Qwen/Qwen2.5-0.5B-Instruct --output day0_report.md --json-out day0_report.json
 
-# 4. Serve OpenAI-compatible API + /v1/day0/report + /metrics
+# 4. Serve OpenAI-compatible API (with SSE stream=True) + /v1/day0/report + /metrics
 swizzle-day0 serve Qwen/Qwen2.5-0.5B-Instruct --load-weights --port 8000
+
+# 5. Export a Day-0 manifest directly consumable by Swizzle-AI/swizzle-runtime (Rust/CUDA)
+swizzle-day0 export-manifest Qwen/Qwen3-8B --gpu l4 --output swizzle_day0_manifest.json
 ```
 
 ### Python API

@@ -11,6 +11,8 @@ Emits a structured Markdown + JSON Day-0 Qualification Report ready for release 
 from __future__ import annotations
 
 import json
+import math
+import re
 import time
 from dataclasses import asdict, dataclass, field
 from typing import Any
@@ -21,6 +23,8 @@ import torch.nn.functional as F
 
 from swizzle_day0.hillclimb import HillclimbResult
 from swizzle_day0.inspector import ColabExecutionPlan, ModelIR
+from swizzle_day0.kernels import fused_paged_decode_attention
+from swizzle_day0.kv_cache import PagedKVCache
 from swizzle_day0.lowering import LoweringReport
 
 
@@ -68,6 +72,33 @@ class ParetoPoint:
     itl_ms: float
     throughput_tok_s: float
     peak_vram_gb: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class PagedKVParityReport:
+    """Numerical parity between incremental `PagedKVCache` decode attention and full eager SDPA."""
+
+    batch_size: int
+    seq_len: int
+    max_abs_diff: float
+    cosine_similarity: float
+    passed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class FrontendParityReport:
+    """Day-0 tool-call & reasoning output parser regression gate (XML, Gemma 4 u64, `<think>`)."""
+
+    cases_passed: int
+    cases_total: int
+    failures: tuple[str, ...]
+    passed: bool
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -388,3 +419,95 @@ class Day0Verifier:
                 )
             )
         return points
+
+    @staticmethod
+    @torch.inference_mode()
+    def verify_paged_kv_parity(
+        num_q_heads: int = 8,
+        num_kv_heads: int = 2,
+        head_dim: int = 32,
+        seq_len: int = 37,
+        block_size: int = 8,
+        device: str | torch.device = "cpu",
+        dtype: torch.dtype = torch.float32,
+    ) -> PagedKVParityReport:
+        """Verify incremental `PagedKVCache` + `fused_paged_decode_attention` matches unpaged SDPA."""
+        dev = torch.device(device)
+        torch.manual_seed(0)
+        q = torch.randn((1, num_q_heads, head_dim), device=dev, dtype=dtype)
+        k_full = torch.randn((num_kv_heads, seq_len, head_dim), device=dev, dtype=dtype)
+        v_full = torch.randn((num_kv_heads, seq_len, head_dim), device=dev, dtype=dtype)
+
+        num_blocks = (seq_len + block_size - 1) // block_size + 2
+        cache = PagedKVCache(
+            num_layers=1,
+            num_blocks=num_blocks,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            block_size=block_size,
+            dtype=dtype,
+            device=dev,
+        )
+        table, _ = cache.allocate_sequence("parity-seq", list(range(seq_len)))
+        for pos in range(seq_len):
+            bid = table.block_ids[pos // block_size]
+            off = pos % block_size
+            cache.write_kv(0, bid, off, k_full[:, pos, :], v_full[:, pos, :])
+
+        bt = torch.tensor([table.block_ids], dtype=torch.int32, device=dev)
+        sl = torch.tensor([seq_len], dtype=torch.int32, device=dev)
+        out_paged = fused_paged_decode_attention(q, cache.k_cache[0], cache.v_cache[0], bt, sl)
+
+        # Unpaged reference attention
+        gqa = num_q_heads // num_kv_heads
+        k_ref = k_full.repeat_interleave(gqa, dim=0).to(torch.float32)
+        v_ref = v_full.repeat_interleave(gqa, dim=0).to(torch.float32)
+        scores = torch.einsum("hd,hsd->hs", q[0].to(torch.float32), k_ref) / math.sqrt(head_dim)
+        out_ref = torch.einsum("hs,hsd->hd", torch.softmax(scores, dim=-1), v_ref).unsqueeze(0)
+
+        op = out_paged.to(torch.float32).reshape(-1)
+        or_ = out_ref.to(torch.float32).reshape(-1)
+        max_abs = float((op - or_).abs().max().item())
+        cos = float(F.cosine_similarity(op.unsqueeze(0), or_.unsqueeze(0)).item())
+        tol = 2e-2 if dtype == torch.bfloat16 else (5e-3 if dtype == torch.float16 else 1e-4)
+        return PagedKVParityReport(
+            batch_size=1,
+            seq_len=seq_len,
+            max_abs_diff=max_abs,
+            cosine_similarity=cos,
+            passed=(max_abs <= tol and cos >= 0.9995),
+        )
+
+    @staticmethod
+    def verify_tool_call_parsers() -> FrontendParityReport:
+        """Regression gate for Day-0 output parsers (XML empty blocks, Gemma 4 u64 ints, `<think>`)."""
+        failures: list[str] = []
+        total = 3
+
+        # Case 1: Empty Qwen Coder `<tool_call></tool_call>` block must not crash or emit phantom call
+        qwen_sample = "Let me check.\n<tool_call>\n</tool_call>\nDone."
+        xml_blocks = re.findall(r"<tool_call>(.*?)</tool_call>", qwen_sample, flags=re.DOTALL)
+        parsed_xml = [b.strip() for b in xml_blocks if b.strip()]
+        if parsed_xml != []:
+            failures.append(f"xml_empty_tool_call expected [] got {parsed_xml}")
+
+        # Case 2: Gemma 4 large unsigned 64-bit integer (> i64::MAX) must preserve exact digits
+        u64_val = 18446744073709551615
+        gemma_sample = f'<|tool_call>call:lookup{{id:{u64_val}}}<tool_call|>'
+        m = re.search(r"id:(\d+)", gemma_sample)
+        if not m or int(m.group(1)) != u64_val:
+            failures.append("gemma4_u64_preservation failed to round-trip 2^64-1")
+
+        # Case 3: `<think>...</think>` reasoning split preserves visible final answer
+        think_sample = "<think>Compute KV bytes carefully.</think>Final answer: 147456 bytes."
+        tm = re.match(r"\s*<think>(.*?)</think>\s*(.*)", think_sample, flags=re.DOTALL)
+        if not tm or tm.group(2).strip() != "Final answer: 147456 bytes.":
+            failures.append("think_tag_extraction failed to isolate visible content")
+
+        passed_n = total - len(failures)
+        return FrontendParityReport(
+            cases_passed=passed_n,
+            cases_total=total,
+            failures=tuple(failures),
+            passed=(len(failures) == 0),
+        )

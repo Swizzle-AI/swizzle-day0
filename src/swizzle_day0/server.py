@@ -1,21 +1,25 @@
-"""Stage 5: OpenAI-Compatible Serving Layer & Prometheus Telemetry Endpoint."""
+"""Stage 5: OpenAI-Compatible Serving Layer (SSE Streaming + Scheduler Stats + Prometheus)."""
 
+import json
 import time
 import uuid
+from collections.abc import Iterator
 from typing import Any
 
 from swizzle_day0.engine import Day0Engine
+from swizzle_day0.scheduler import ContinuousBatchScheduler
 from swizzle_day0.verifier import Day0QualificationReport
 
 
 def create_app(
     engine: Day0Engine,
     report: Day0QualificationReport | None = None,
+    scheduler: ContinuousBatchScheduler | None = None,
 ) -> Any:
     """Create a FastAPI OpenAI-compatible inference & Day-0 qualification server."""
     try:
         from fastapi import FastAPI
-        from fastapi.responses import PlainTextResponse
+        from fastapi.responses import PlainTextResponse, StreamingResponse
         from pydantic import BaseModel, Field
     except ImportError as exc:  # pragma: no cover
         raise RuntimeError(
@@ -24,12 +28,13 @@ def create_app(
 
     app = FastAPI(
         title="Swizzle Day-0 Inference Server",
-        version="0.1.0",
+        version="0.3.0",
         description="Autonomous Day-0 LLM onboarding, kernel hillclimbing, and OpenAI-compatible serving.",
     )
 
     stats = {
         "requests_total": 0,
+        "stream_requests_total": 0,
         "prompt_tokens_total": 0,
         "completion_tokens_total": 0,
     }
@@ -44,6 +49,7 @@ def create_app(
         messages: list[ChatMessage]
         max_tokens: int = Field(default=128, ge=1, le=32768)
         temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+        stream: bool = False
         tools: list[dict[str, Any]] | None = None
 
     @app.get("/health")
@@ -79,8 +85,18 @@ def create_app(
             "execution_plan": plan.to_dict(),
         }
 
+    @app.get("/v1/scheduler/stats")
+    def scheduler_stats() -> dict[str, Any]:
+        if scheduler is not None:
+            return scheduler.stats()
+        return {
+            "scheduler_attached": False,
+            "requests_total": stats["requests_total"],
+            "stream_requests_total": stats["stream_requests_total"],
+        }
+
     @app.post("/v1/chat/completions")
-    def chat_completions(req: ChatCompletionRequest) -> dict[str, Any]:
+    def chat_completions(req: ChatCompletionRequest) -> Any:
         t0 = time.perf_counter()
         msgs = [m.model_dump() for m in req.messages]
         text, p_toks, c_toks = engine.generate_text(
@@ -93,10 +109,54 @@ def create_app(
         stats["prompt_tokens_total"] += p_toks
         stats["completion_tokens_total"] += c_toks
 
+        req_id = f"chatcmpl-{uuid.uuid4().hex[:16]}"
+        created = int(time.time())
+
+        if req.stream:
+            stats["stream_requests_total"] += 1
+
+            def _event_stream() -> Iterator[str]:
+                # Opening role delta flushed immediately (mirrors vLLM semantic-router TTFT fix)
+                first = {
+                    "id": req_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": req.model,
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
+                }
+                yield f"data: {json.dumps(first)}\n\n"
+                words = text.split(" ")
+                for idx, word in enumerate(words):
+                    piece = word if idx == 0 else f" {word}"
+                    chunk = {
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": req.model,
+                        "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}],
+                    }
+                    yield f"data: {json.dumps(chunk)}\n\n"
+                final = {
+                    "id": req_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": req.model,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    "usage": {
+                        "prompt_tokens": p_toks,
+                        "completion_tokens": c_toks,
+                        "total_tokens": p_toks + c_toks,
+                    },
+                }
+                yield f"data: {json.dumps(final)}\n\n"
+                yield "data: [DONE]\n\n"
+
+            return StreamingResponse(_event_stream(), media_type="text/event-stream")
+
         return {
-            "id": f"chatcmpl-{uuid.uuid4().hex[:16]}",
+            "id": req_id,
             "object": "chat.completion",
-            "created": int(time.time()),
+            "created": created,
             "model": req.model,
             "choices": [
                 {
@@ -119,6 +179,9 @@ def create_app(
             "# HELP swizzle_day0_requests_total Total chat completion requests served.",
             "# TYPE swizzle_day0_requests_total counter",
             f"swizzle_day0_requests_total {stats['requests_total']}",
+            "# HELP swizzle_day0_stream_requests_total Total SSE streaming requests served.",
+            "# TYPE swizzle_day0_stream_requests_total counter",
+            f"swizzle_day0_stream_requests_total {stats['stream_requests_total']}",
             "# HELP swizzle_day0_prompt_tokens_total Total prompt tokens processed.",
             "# TYPE swizzle_day0_prompt_tokens_total counter",
             f"swizzle_day0_prompt_tokens_total {stats['prompt_tokens_total']}",
@@ -126,6 +189,10 @@ def create_app(
             "# TYPE swizzle_day0_completion_tokens_total counter",
             f"swizzle_day0_completion_tokens_total {stats['completion_tokens_total']}",
         ]
+        if scheduler is not None:
+            s = scheduler.stats()
+            lines.append(f"swizzle_day0_kv_utilization {s['kv_utilization']}")
+            lines.append(f"swizzle_day0_kv_prefix_hit_rate {s['kv_prefix_hit_rate']}")
         if active_report and active_report.hillclimb:
             for op, res in active_report.hillclimb.items():
                 lines.append(f'swizzle_day0_kernel_speedup{{op="{op}"}} {res.speedup_vs_eager}')
