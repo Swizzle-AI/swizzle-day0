@@ -35,17 +35,20 @@ flowchart LR
 
 ## Measured Google Colab Pro Benchmarks (NVIDIA L4, `sm89`, 64 MB L2 Flush)
 
-Verified end-to-end on a live Google Colab Pro **NVIDIA L4** (`23,034 MiB`, `300 GB/s` HBM, `BF16`, `batch_tokens=1024`) against `Qwen/Qwen2.5-0.5B-Instruct` — full log in [`benchmarks/colab_pro_l4_qwen25_05b.md`](benchmarks/colab_pro_l4_qwen25_05b.md):
+Verified live on Google Colab Pro **NVIDIA L4** (`23,034 MiB`, `300 GB/s` HBM, `BF16` + native SM89 `FP8 torch._scaled_mm`) across **`Qwen/Qwen3-8B` (8.19B)** ([full log](benchmarks/colab_pro_l4_qwen3_8b_fp8.md)) and **`Qwen/Qwen2.5-0.5B-Instruct`** ([full log](benchmarks/colab_pro_l4_qwen25_05b.md)):
 
-| Operator (`BF16`, `T=1024`) | PyTorch Eager (ms) | Swizzle Triton (ms) | Speedup | Measured HBM BW | % L4 Roofline | Bottleneck |
-| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| **`rmsnorm`** | `0.0778` | **`0.0174`** | **`4.47x`** | **`210.9 GB/s`** | **`70.3%`** | `hbm-bandwidth-saturated` |
-| **`swiglu`** | `0.4639` | **`0.1362`** | **`3.41x`** | **`219.4 GB/s`** | **`73.1%`** | `hbm-bandwidth-saturated` |
-| **`rope`** | `0.0440` | **`0.0113`** | **`3.91x`** | `84.4 GB/s` | `28.1%` | `launch-latency-bound` |
-| **`add_rmsnorm`** | `0.1116` | **`0.0348`** | **`3.21x`** | **`210.9 GB/s`** | **`70.3%`** | `hbm-bandwidth-saturated` |
+| Kernel / Primitive (`Qwen/Qwen3-8B` shapes on L4 `sm89`) | PyTorch Eager | Swizzle Day-0 | **L4 Speedup** | Bandwidth / TFLOPS | Fidelity (`cos`) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **Triton PagedAttention** (`B=4, S=1024, GQA 32/8, D=128`) | `2.037 ms` | **`0.140 ms`** | **`14.52x`** | Online-softmax SRAM | **`1.000000`** |
+| **`StaticCUDAGraphRunner`** (`12x` Triton RMSNorm decode) | `0.6267 ms` | **`0.0753 ms`** | **`8.33x`** | `40` replays, `0` fallbacks | Exact |
+| **Triton `swiglu`** (`T=1024, I=12288`, 64 MB L2 flush) | `2.0470 ms` | **`0.3410 ms`** | **`6.00x`** | **`221.4 GB/s` (`73.8%` L4)** | `1.000000` |
+| **Triton `qk_norm_rope`** (`T=1024, NH=32, D=128`) | `0.1444 ms` | **`0.0277 ms`** | **`5.22x`** | `154.1 GB/s` (`51.4%` L4) | `1.000000` |
+| **Triton `add_rmsnorm`** (`T=1024, H=4096`, 64 MB L2 flush) | `0.5847 ms` | **`0.1495 ms`** | **`3.91x`** | **`224.5 GB/s` (`74.8%` L4)** | `1.000000` |
+| **Triton `rmsnorm`** (`T=1024, H=4096`, 64 MB L2 flush) | `0.2837 ms` | **`0.0727 ms`** | **`3.90x`** | **`230.9 GB/s` (`77.0%` L4)** | `1.000000` |
+| **`FP8Linear` (`torch._scaled_mm`, `M=32, 4096->12288`)** | `0.600 ms` | **`0.416 ms`** | **`1.44x`** | `5.4 -> 7.7 TFLOPS` (`-50%` wt) | `0.999328` |
+| **`FP8Linear` (`torch._scaled_mm`, `M=1024, 4096->12288`)** | `1.512 ms` | **`1.203 ms`** | **`1.26x`** | **`68.2 -> 85.7 TFLOPS`** | `0.999323` |
 
-- **Automated Lowering:** `222` modules scanned -> **`49` RMSNorm + `24` SwiGLU MLPs** fused automatically (`146` HBM round-trips eliminated/forward), **`100%` greedy token parity**, `KL = 2.90e-03`, `cosine = 0.9994`.
-- **Zero-Load Inspector & Live Jinja2 Fuzzer:** Remote HTTP `Range` safetensors header read succeeded with zero weight download; live 6-case fuzzer caught a real `multimodal_content` `TypeError` in the model's HF chat template.
+- **Live End-to-End `Qwen/Qwen3-8B` (8.19B) on Single L4 (22 GB):** Automatically lowered **`145` RMSNorm + `36` SwiGLU + `252` FP8Linear** (`362` HBM round-trips saved/forward), shrinking VRAM **`15.41 GB -> 8.94 GB` (`-6.47 GB / -42.0%`)** with **`12/12` (`100.0%`) exact greedy token match** (`cosine = 0.9964`, `KL = 1.32e-02`, `6/6` Jinja2 fuzz passed, remote `Range` header detected `qk_norm=True` across `399` tensors).
 
 ---
 
