@@ -122,7 +122,8 @@ class Day0QualificationReport:
             f"- **Target Hardware:** `{plan.hardware.name}` (`{plan.hardware.sm_tag}`, {plan.hardware.vram_gb:.1f} GB VRAM, {plan.hardware.hbm_bandwidth_gbs:.0f} GB/s HBM)",
             f"- **Architecture:** `{ir.model_type}` | Attention: `{ir.attention_kind}` | Norm: `{ir.norm_type}` | Act: `{ir.activation}` | MoE: `{ir.is_moe}` | Multimodal: `{ir.is_multimodal}`",
             f"- **Dimensions:** {ir.num_hidden_layers}L x {ir.hidden_size}H (heads={ir.num_attention_heads}, kv_heads={ir.num_key_value_heads}, head_dim={ir.head_dim}, vocab={ir.vocab_size})",
-            f"- **Estimated Params:** {ir.estimated_params / 1e9:.2f}B | Native dtype: `{ir.native_dtype}`",
+            f"- **Estimated Params:** {ir.estimated_params / 1e9:.2f}B | Native dtype: `{ir.native_dtype}` | Pre-quantized: `{ir.quantization.quant_method}` ({ir.quantization.effective_precision})",
+            f"- **Chat Template Fuzz:** `{ir.chat_template.fuzz_cases_passed}/{ir.chat_template.fuzz_cases_total}` passed" if ir.chat_template.fuzz_cases_total else f"- **Chat Template Present:** `{ir.chat_template.has_template}`",
             "",
             "## Stage 1: Hardware & Memory Plan",
             "",
@@ -153,7 +154,8 @@ class Day0QualificationReport:
                     "",
                     f"- Modules scanned: `{self.lowering.total_modules_scanned}`",
                     f"- RMSNorm fused: `{self.lowering.rmsnorm_lowered}`",
-                    f"- SwiGLU MLPs fused: `{self.lowering.swiglu_lowered}`",
+                    f"- SwiGLU MLPs fused: `{self.lowering.swiglu_lowered}` (packed `gate_up`: `{self.lowering.gate_up_swiglu_lowered}`, FX functional: `{self.lowering.fx_swiglu_lowered}`)",
+                    f"- FP8 Linear lowered: `{self.lowering.fp8_linear_lowered}`",
                     f"- Estimated HBM round-trips eliminated/forward: `{self.lowering.estimated_hbm_roundtrips_saved_per_forward}`",
                 ]
             )
